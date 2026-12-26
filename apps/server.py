@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 from functools import partial
@@ -81,6 +82,9 @@ def create_app(
     if jobs is None and worker is not None:
         jobs = LearningJobManager()
     use_ollama_backend = is_default_app
+    # Model swaps wait for in-flight readers, and those readers can only finish on this event
+    # loop. Swaps therefore run in a worker thread, one at a time so they cannot use up the pool.
+    swap_lock = asyncio.Lock()
 
     def promote_ollama_candidate(model_tag: str) -> int:
         version = mgr.promote_candidate(candidate_model=model_tag)
@@ -257,12 +261,15 @@ def create_app(
                 force=req.force,
             )
             if report.get("status") == "PROMOTED":
-                mgr.promote_candidate(
-                    candidate_model=orch.active_model,
-                    new_version=orch.model_version,
-                )
+                async with swap_lock:
+                    await run_in_threadpool(
+                        mgr.promote_candidate,
+                        candidate_model=orch.active_model,
+                        new_version=orch.model_version,
+                    )
             elif report.get("status") == "ROLLED_BACK":
-                mgr.rollback_to_anchor()
+                async with swap_lock:
+                    await run_in_threadpool(mgr.rollback_to_anchor)
             return report
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
@@ -285,10 +292,15 @@ def create_app(
                 detail="No trained candidate model is available to promote.",
             )
         try:
-            new_v = mgr.promote_candidate(candidate_model=cand, new_version=req.version)
-            orch.active_model = cand
-            orch.model_version = new_v
-            orch.semantic_cache.clear()
+            async with swap_lock:
+                new_v = await run_in_threadpool(
+                    mgr.promote_candidate,
+                    candidate_model=cand,
+                    new_version=req.version,
+                )
+                orch.active_model = cand
+                orch.model_version = new_v
+                orch.semantic_cache.clear()
             return {
                 "status": "PROMOTED",
                 "new_version": new_v,
@@ -300,10 +312,11 @@ def create_app(
     @app.post("/models/rollback")
     async def rollback_model():
         try:
-            new_v = mgr.rollback_to_anchor()
-            orch.active_model = mgr.anchor_model
-            orch.model_version = new_v
-            orch.semantic_cache.clear()
+            async with swap_lock:
+                new_v = await run_in_threadpool(mgr.rollback_to_anchor)
+                orch.active_model = mgr.anchor_model
+                orch.model_version = new_v
+                orch.semantic_cache.clear()
             return {
                 "status": "ROLLED_BACK",
                 "model_version": new_v,

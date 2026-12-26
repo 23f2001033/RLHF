@@ -1,6 +1,9 @@
 """Trafilatura HTML DOM extractor and sitemap crawler for technical documentation."""
 
+import asyncio
+import ipaddress
 import re
+import socket
 from typing import Optional
 import httpx
 from loguru import logger
@@ -10,6 +13,23 @@ from core.schemas import ScrapedDocumentSchema
 from ingestion.sources.base import BaseIngestionSource, canonicalize_url
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
+
+async def reject_private_address(request: httpx.Request) -> None:
+    """Refuse requests whose host resolves to any address that is not public.
+
+    Used as an httpx request hook, so it also runs on every redirect. DNS can still change
+    between this check and the connection, so production also needs outbound firewall rules.
+    """
+    host = request.url.host
+    infos = await asyncio.get_running_loop().getaddrinfo(
+        host, request.url.port, type=socket.SOCK_STREAM
+    )
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0].split("%")[0])
+        address = getattr(address, "ipv4_mapped", None) or address
+        if not address.is_global or address.is_multicast:
+            raise httpx.RequestError(f"Blocked non-public address for host '{host}'", request=request)
 
 
 class TrafilaturaExtractor:
@@ -71,7 +91,12 @@ class SitemapCrawlerSource(BaseIngestionSource):
         urls = [query] if isinstance(query, str) else list(query)
 
         headers = {"User-Agent": USER_AGENT}
-        async with httpx.AsyncClient(timeout=self.timeout, headers=headers, follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            headers=headers,
+            follow_redirects=True,
+            event_hooks={"request": [reject_private_address]},
+        ) as client:
             for raw_url in urls[:max_results]:
                 canon_url = canonicalize_url(raw_url)
                 if not canon_url:

@@ -422,4 +422,16 @@ class HuggingFaceLoRAWorker:
         )
         context_support = supported_token_count / answer_token_count if answer_token_count else 0.0
         score = 2.5 * kw_cov + cite_pres + 1.5 * context_support
+
+        # The benchmark prompt contains the context, so pasting it back would earn full marks.
+        # An answer that reproduces most of the context verbatim is capped below the pass mark.
+        def eight_grams(text: str) -> set[tuple[str, ...]]:
+            tokens = re.findall(r"[a-z0-9]+", text.lower())
+            return {tuple(tokens[i : i + 8]) for i in range(len(tokens) - 7)}
+
+        context_grams = eight_grams(case.ground_truth_context)
+        if context_grams:
+            copied = len(context_grams & eight_grams(answer)) / len(context_grams)
+            if copied > 0.5:
+                score = min(score, 2.0)
         return round(min(5.0, max(0.0, score)), 4)
